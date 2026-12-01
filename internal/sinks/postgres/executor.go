@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5"
@@ -18,30 +19,43 @@ func (pe *Executor) Init(ctx context.Context, url string) error {
 	slog.Info("SINK (Postgres): Initializing connection pool")
 	var err error
 
-	// Parse the URL string to allow for further customization of the pool configuration if needed.
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return err
 	}
+	// QueryExecModeExec pipelines multi-row batches in a single network
+	// round-trip without extra Parse/Describe Sync trips or unbounded server
+	// statement-cache growth for variable-sized tail batches.
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 
-	pe.Pool, err = pgxpool.NewWithConfig(ctx, config)
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return err
 	}
 
-	// Check the actual connection
-	if err := pe.Pool.Ping(ctx); err != nil {
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
 		return err
 	}
 
+	pe.Pool = pool
 	slog.Info("SINK (Postgres): Connection pool is ready")
 	return nil
 }
 
-// [Pattern: Batch Execution] ExecuteBatch sends multiple SQL commands in a single network round-trip to optimize I/O.
+// [Pattern: Batch Execution] ExecuteBatch pipelines all statements in a single
+// network round-trip. PostgreSQL executes all extended-protocol queries sent
+// before a single Sync inside one implicit atomic transaction, so any failure
+// rolls back the whole flush cleanly without extra BEGIN/COMMIT round-trips.
 func (pe *Executor) ExecuteBatch(ctx context.Context, queries []string, argsList [][]any) error {
 	if len(queries) == 0 {
 		return nil
+	}
+	if pe.Pool == nil {
+		return fmt.Errorf("PostgreSQL connection pool is not initialized")
+	}
+	if len(queries) != len(argsList) {
+		return fmt.Errorf("query and argument batch lengths differ: %d != %d", len(queries), len(argsList))
 	}
 
 	batch := &pgx.Batch{}
@@ -50,15 +64,15 @@ func (pe *Executor) ExecuteBatch(ctx context.Context, queries []string, argsList
 	}
 
 	br := pe.Pool.SendBatch(ctx, batch)
-	defer br.Close()
-
 	for i := 0; i < len(queries); i++ {
 		if _, err := br.Exec(); err != nil {
-			// Log details about the failing command for easy debugging.
-			return err // The error has been logged in DataProcessor, just return it here
+			_ = br.Close()
+			return fmt.Errorf("execute PostgreSQL statement %d: %w", i+1, err)
 		}
 	}
-
+	if err := br.Close(); err != nil {
+		return fmt.Errorf("close PostgreSQL batch: %w", err)
+	}
 	return nil
 }
 
@@ -67,6 +81,7 @@ func (pe *Executor) Close() error {
 	if pe.Pool != nil {
 		slog.Info("SINK (Postgres): Closing connection pool")
 		pe.Pool.Close()
+		pe.Pool = nil
 	}
 	return nil
 }

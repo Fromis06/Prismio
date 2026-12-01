@@ -12,6 +12,14 @@ type MultiSink struct {
 	pipelines []Pipeline
 }
 
+type nonBlockingWriter interface {
+	TryWriteShared(bag *models.SharedEventBag) bool
+}
+
+type decodedSupportChecker interface {
+	SupportsDecoded() bool
+}
+
 func NewMultiSink() *MultiSink {
 	return &MultiSink{pipelines: make([]Pipeline, 0)}
 }
@@ -19,6 +27,21 @@ func NewMultiSink() *MultiSink {
 // AddPipeline adds a child pipeline to the list to receive data.
 func (m *MultiSink) AddPipeline(p Pipeline) {
 	m.pipelines = append(m.pipelines, p)
+}
+
+// SupportsDecoded reports whether every registered pipeline can consume
+// pre-decoded rows directly without requiring JSON-encoded ChangeEvent payloads.
+func (m *MultiSink) SupportsDecoded() bool {
+	if len(m.pipelines) == 0 {
+		return false
+	}
+	for _, p := range m.pipelines {
+		checker, ok := p.(decodedSupportChecker)
+		if !ok || !checker.SupportsDecoded() {
+			return false
+		}
+	}
+	return true
 }
 
 // TunablePipelines returns all currently active child pipelines that expose
@@ -81,23 +104,26 @@ func (m *MultiSink) IsActive() bool {
 }
 
 // WriteShared implements the Pipeline interface. This method is not expected to be
-// called on a MultiSink, as the primary entry point is WriteBatch. Calling it
-// indicates a potential logic error in the pipeline's construction.
+// called on a MultiSink, as the primary entry point is WriteBatch / WriteDecodedBatch.
 func (m *MultiSink) WriteShared(bag *models.SharedEventBag) {
-	// We must call Done() to prevent the bag from leaking.
 	bag.Done()
 	slog.Error("MultiSink.WriteShared was called, which is not an expected workflow. The event bag was dropped to prevent data races.")
 }
 
 // WriteBatch sends an event bag to all registered child pipelines.
-// It uses a reference counting mechanism to ensure the event bag
-// is returned to the pool only after ALL pipelines have finished processing, preventing data races.
 func (m *MultiSink) WriteBatch(events []*pb.ChangeEvent) error {
+	return m.WriteDecodedBatch(events, nil)
+}
+
+// WriteDecodedBatch sends an event bag (with optional pre-decoded rows) to all
+// active child pipelines. It uses a 2-pass dispatch so fast sinks with buffer
+// room receive the bag immediately regardless of registration order before
+// blocking on any slow sink whose channel is full.
+func (m *MultiSink) WriteDecodedBatch(events []*pb.ChangeEvent, decoded []models.DecodedRow) error {
 	if len(events) == 0 {
 		return nil
 	}
 
-	// 1. Filter out active pipelines to determine the number of references.
 	activePipelines := make([]Pipeline, 0, len(m.pipelines))
 	for _, p := range m.pipelines {
 		if p.IsActive() {
@@ -105,17 +131,34 @@ func (m *MultiSink) WriteBatch(events []*pb.ChangeEvent) error {
 		}
 	}
 
-	// 2. If no pipelines are active, the MultiSink is responsible for returning the bag to the pool.
 	if len(activePipelines) == 0 {
+		clear(events)
 		models.ChangeEventBagPool.Put(events[:0])
+		if decoded != nil {
+			clear(decoded)
+			models.DecodedRowBagPool.Put(decoded[:0])
+		}
 		return nil
 	}
 
-	// 3. Create a shared event bag with a reference counter equal to the number of active pipelines.
-	sharedBag := models.NewSharedEventBag(events, int32(len(activePipelines)))
+	sharedBag := models.NewSharedDecodedEventBag(events, decoded, int32(len(activePipelines)))
 
-	// 4. Send the shared bag to each active pipeline.
+	// Pass 1: Deliver immediately to all sinks that have channel headroom so a
+	// slow sink placed earlier in config does not delay faster siblings.
+	var blocked []Pipeline
 	for _, p := range activePipelines {
+		if nb, ok := p.(nonBlockingWriter); ok {
+			if nb.TryWriteShared(sharedBag) {
+				continue
+			}
+			blocked = append(blocked, p)
+			continue
+		}
+		p.WriteShared(sharedBag)
+	}
+
+	// Pass 2: Apply backpressure on any remaining saturated sinks.
+	for _, p := range blocked {
 		p.WriteShared(sharedBag)
 	}
 
