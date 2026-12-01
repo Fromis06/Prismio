@@ -21,6 +21,21 @@ func (m *MultiSink) AddPipeline(p Pipeline) {
 	m.pipelines = append(m.pipelines, p)
 }
 
+// TunablePipelines returns all currently active child pipelines that expose
+// per-sink adaptive tuning controls.
+func (m *MultiSink) TunablePipelines() []TunablePipeline {
+	result := make([]TunablePipeline, 0, len(m.pipelines))
+	for _, p := range m.pipelines {
+		if !p.IsActive() {
+			continue
+		}
+		if tp, ok := p.(TunablePipeline); ok {
+			result = append(result, tp)
+		}
+	}
+	return result
+}
+
 // PendingEvents returns the HIGHEST backpressure level among active child pipelines.
 // The system is only as fast as its slowest sink.
 func (m *MultiSink) PendingEvents() int64 {

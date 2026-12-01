@@ -14,6 +14,13 @@ type QueryBuilder interface {
 	BuildQuery(event *pb.ChangeEvent) (query string, args []any)
 }
 
+// BatchQueryBuilder is an optional extension of QueryBuilder for sinks that can
+// combine multiple ChangeEvents into fewer multi-row SQL statements while
+// preserving event ordering and idempotency.
+type BatchQueryBuilder interface {
+	BuildBatch(events []*pb.ChangeEvent) (queries []string, args [][]any)
+}
+
 // DatabaseExecutor is responsible for managing the physical connection
 // and executing SQL statements on the target database.
 type DatabaseExecutor interface {
@@ -31,4 +38,16 @@ type Pipeline interface {
 	Stop() error
 	IsActive() bool
 	PendingEvents() int64
+}
+
+// TunablePipeline exposes per-sink adaptive batching state so AutoTuner can
+// tune each destination independently without cross-sink probe interference.
+type TunablePipeline interface {
+	Pipeline
+	SinkName() string
+	Probe() *models.FlushProbe
+	BatchMaxSize() int64
+	SetBatchMaxSize(size int64)
+	BatchTimeoutMs() int64
+	SetBatchTimeoutMs(ms int64)
 }

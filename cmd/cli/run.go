@@ -137,7 +137,7 @@ func Run() {
 
 				// Manual keeps the chosen values. Automatic lets the tuner change them.
 				if newApp.Config.Tuning.IsAutomatic() {
-					newApp.AutoTuner.Start()
+					newApp.AutoTuner.Start(ctx)
 					slog.Info("AUTO-TUNER: Running in Automatic mode")
 				} else {
 					slog.Info("AUTO-TUNER: Locked (Manual mode) — using the config exactly as set by the user")

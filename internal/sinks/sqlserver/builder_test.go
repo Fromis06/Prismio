@@ -115,6 +115,95 @@ func TestSQLServerSinkIsRegistered(t *testing.T) {
 	}
 }
 
+func TestBuilderBuildBatch(t *testing.T) {
+	builder := &Builder{}
+
+	t.Run("combines compatible keyed inserts into one multi-row merge", func(t *testing.T) {
+		events := []*pb.ChangeEvent{
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 1, "name": "A"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 2, "name": "B"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 3, "name": nil}),
+		}
+		queries, args := builder.BuildBatch(events)
+		if len(queries) != 1 || len(args) != 1 {
+			t.Fatalf("expected 1 merged statement, got %d queries / %d args", len(queries), len(args))
+		}
+		wantQuery := "MERGE INTO [users] WITH (HOLDLOCK) AS target USING (VALUES (@p1, @p2), (@p3, @p4), (@p5, @p6)) AS source ([id], [name]) ON target.[id] = source.[id] WHEN MATCHED THEN UPDATE SET [name] = source.[name] WHEN NOT MATCHED THEN INSERT ([id], [name]) VALUES (source.[id], source.[name]);"
+		if queries[0] != wantQuery {
+			t.Fatalf("query mismatch\n got: %s\nwant: %s", queries[0], wantQuery)
+		}
+		wantArgs := []any{float64(1), "A", float64(2), "B", float64(3), nil}
+		if !reflect.DeepEqual(args[0], wantArgs) {
+			t.Fatalf("args mismatch\n got: %#v\nwant: %#v", args[0], wantArgs)
+		}
+	})
+
+	t.Run("splits duplicate primary keys to avoid SQL Server error 8672", func(t *testing.T) {
+		events := []*pb.ChangeEvent{
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 1, "name": "first"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 1, "name": "replay"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 2, "name": "second"}),
+		}
+		queries, args := builder.BuildBatch(events)
+		if len(queries) != 2 {
+			t.Fatalf("expected duplicate PK to split into 2 MERGE statements, got %d", len(queries))
+		}
+		if len(args[0]) != 2 || len(args[1]) != 4 {
+			t.Fatalf("unexpected arg splits: %d and %d", len(args[0]), len(args[1]))
+		}
+	})
+
+	t.Run("preserves exact ordering across mixed DML actions", func(t *testing.T) {
+		events := []*pb.ChangeEvent{
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 1, "name": "A"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 2, "name": "B"}),
+			event(pb.Action_UPDATE, "users", []string{"id"}, map[string]any{"id": 1}, map[string]any{"id": 1, "name": "A2"}),
+			event(pb.Action_INSERT, "users", []string{"id"}, nil, map[string]any{"id": 3, "name": "C"}),
+			event(pb.Action_DELETE, "users", []string{"id"}, map[string]any{"id": 2}, nil),
+		}
+		queries, args := builder.BuildBatch(events)
+		if len(queries) != 4 || len(args) != 4 {
+			t.Fatalf("expected 4 statements (2-row merge, update, 1-row merge, delete), got %d", len(queries))
+		}
+		if len(args[0]) != 4 {
+			t.Fatalf("first statement should contain 2 rows (4 args), got %d", len(args[0]))
+		}
+	})
+
+	t.Run("combines keyless inserts into multi-row insert", func(t *testing.T) {
+		events := []*pb.ChangeEvent{
+			event(pb.Action_INSERT, "audit", nil, nil, map[string]any{"msg": "a"}),
+			event(pb.Action_INSERT, "audit", nil, nil, map[string]any{"msg": "b"}),
+		}
+		queries, args := builder.BuildBatch(events)
+		if len(queries) != 1 {
+			t.Fatalf("expected 1 statement, got %d", len(queries))
+		}
+		want := "INSERT INTO [audit] ([msg]) VALUES (@p1), (@p2);"
+		if queries[0] != want {
+			t.Fatalf("got %s, want %s", queries[0], want)
+		}
+		if !reflect.DeepEqual(args[0], []any{"a", "b"}) {
+			t.Fatalf("unexpected args: %#v", args[0])
+		}
+	})
+
+	t.Run("splits batches exceeding maxBatchParams", func(t *testing.T) {
+		// 2 columns per row -> maxBatchRows (1000) hits 2000 params -> 1005 rows should split into 2 statements.
+		events := make([]*pb.ChangeEvent, 1005)
+		for i := range events {
+			events[i] = event(pb.Action_INSERT, "items", []string{"id"}, nil, map[string]any{"id": i + 1, "val": "x"})
+		}
+		queries, args := builder.BuildBatch(events)
+		if len(queries) != 2 {
+			t.Fatalf("expected 2 statements for 1005 rows, got %d", len(queries))
+		}
+		if len(args[0]) != 2000 || len(args[1]) != 10 {
+			t.Fatalf("unexpected param split: %d and %d", len(args[0]), len(args[1]))
+		}
+	})
+}
+
 func event(action pb.Action, table string, keyNames []string, before, after map[string]any) *pb.ChangeEvent {
 	return &pb.ChangeEvent{
 		Action:   action,
