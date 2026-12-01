@@ -1,6 +1,7 @@
 package tuning
 
 import (
+	"context"
 	"log/slog"
 	"runtime"
 	"time"
@@ -16,6 +17,14 @@ const (
 	ramCeilingPercent    = 95.0
 	ramSafeResumePercent = 85.0
 
+	// Require Prismio itself to hold meaningful heap before host-wide RAM
+	// pressure pauses WAL intake, preventing unrelated host processes from
+	// throttling a lightweight Prismio instance.
+	ramMinProcessHeapMB     = 512.0
+	ramResumeProcessHeapMB  = 256.0
+	ramProcessMaxPercent    = 50.0
+	ramProcessResumePercent = 35.0
+
 	backlogHighWatermarkSec = 1.5
 	backlogLowWatermarkSec  = 0.1
 	minWorkers              = 1
@@ -28,7 +37,7 @@ const (
 	timeoutMarginFactor = 1.3
 
 	// idleStaleFactor defines how many tuner cycles may pass without a flush
-	// before the system is considered idle.
+	// before a sink is considered idle.
 	idleStaleFactor = 2
 )
 
@@ -39,29 +48,32 @@ const (
 	ramThrottled
 )
 
-// AutoTuner now has only 3 responsibilities, each using its specific signal:
+type memorySnapshot struct {
+	HostUsedPercent float64
+	HostTotalBytes  uint64
+	ProcessHeap     uint64
+}
+
+type tunableProvider interface {
+	TunablePipelines() []sinks.TunablePipeline
+}
+
+// AutoTuner coordinates three runtime feedback loops:
 //
-//  1. RAM guard (gopsutil) -> signals FlushProbe to back off, immediately cutting BatchMaxSize
-//     if an emergency ceiling is exceeded.
-//  2. Actual backlog (events waiting in EventChan, measured by event count, not bag count) -> Worker Count.
-//  3. Smoothed EPS + CONVERGED batch (not the currently probing batch) from
-//     FlushProbe -> Batch Timeout.
-//
-// The Batch Size PROBING is no longer here — it runs real-time within
-// FlushProbe.RecordFlush (models/flush_probe.go), called by DataProcessor
-// on each flush instead of waiting for AutoTuner's 10s tick.
+//  1. RAM guard -> pauses WAL ingest via GlobalState.SetRAMThrottled(true)
+//     (leaving sink batch sizes intact so backlog drains at full speed).
+//  2. Backlog -> adjusts DataProcessingWorkerCount.
+//  3. Per-sink FlushProbe SmoothedEPS + StableBatch -> independently updates
+//     each sink's BatchTimeout so fast and slow destinations never interfere.
 type AutoTuner struct {
-	// Configuration and state references
 	Config      *config.AppConfig
 	Counts      *models.EventsCount
 	GlobalState *models.GlobalState
 	Pipeline    sinks.Pipeline
 
-	ramState ramState
-
-	// tickInterval is set once in runLoop and reused by tuneTimeout to
-	// decide the idle-detection window (idleStaleFactor * tickInterval).
+	ramState     ramState
 	tickInterval time.Duration
+	readMemory   func() (memorySnapshot, error)
 }
 
 func NewAutoTuner(cfg *config.AppConfig, counts *models.EventsCount, state *models.GlobalState, pipeline sinks.Pipeline) *AutoTuner {
@@ -71,15 +83,34 @@ func NewAutoTuner(cfg *config.AppConfig, counts *models.EventsCount, state *mode
 		GlobalState: state,
 		Pipeline:    pipeline,
 		ramState:    ramNormal,
+		readMemory:  defaultMemoryReader,
 	}
 }
 
-func (at *AutoTuner) Start() {
-	slog.Info("AUTO-TUNER: Starting...")
-	go at.runLoop()
+func defaultMemoryReader() (memorySnapshot, error) {
+	v, err := mem.VirtualMemory()
+	if err != nil {
+		return memorySnapshot{}, err
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return memorySnapshot{
+		HostUsedPercent: v.UsedPercent,
+		HostTotalBytes:  v.Total,
+		ProcessHeap:     ms.HeapAlloc,
+	}, nil
 }
 
-func (at *AutoTuner) runLoop() {
+// Start launches the auto-tuner loop and exits cleanly when ctx is canceled.
+func (at *AutoTuner) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	slog.Info("AUTO-TUNER: Starting...")
+	go at.runLoop(ctx)
+}
+
+func (at *AutoTuner) runLoop(ctx context.Context) {
 	interval := time.Duration(at.Config.Monitor.MonitorIntervalSec*2) * time.Second
 	if interval <= 0 {
 		interval = 10 * time.Second
@@ -89,70 +120,126 @@ func (at *AutoTuner) runLoop() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		// Start is normally called only in Automatic mode, but keep this
-		// guard at the mutation boundary as well. It protects the configured
-		// values if the mode changes through a future runtime control path.
-		if !at.Config.Tuning.IsAutomatic() {
-			continue
+	for {
+		select {
+		case <-ctx.Done():
+			at.setRAMThrottle(false, at.tunablePipelines())
+			slog.Info("AUTO-TUNER: Stopped")
+			return
+		case <-ticker.C:
+			// Keep a guard at the mutation boundary in case mode changes at runtime.
+			if !at.Config.Tuning.IsAutomatic() {
+				continue
+			}
+			at.tick()
 		}
+	}
+}
 
-		at.checkRAMGuard()
-		at.tuneWorkerCount()
-		at.tuneTimeout()
+func (at *AutoTuner) tick() {
+	tunables := at.tunablePipelines()
 
+	at.checkRAMGuard(tunables)
+	at.tuneWorkerCount(tunables)
+	at.tuneTimeouts(tunables)
+
+	// Keep AppConfig.Batch in sync for single-sink setups (used by monitor/UI).
+	if len(tunables) == 1 {
+		at.Config.Batch.BatchMaxSize.Store(tunables[0].BatchMaxSize())
+		at.Config.Batch.BatchTimeout.Store(tunables[0].BatchTimeoutMs())
+	}
+
+	if len(tunables) == 0 {
 		slog.Info("AUTO-TUNER",
 			"ram_state", at.ramStateLabel(),
 			"pending_events", at.Pipeline.PendingEvents(),
 			"workers", at.Config.DataProcessing.DataProcessingWorkerCount.Load(),
-			"batch_size", at.Config.Batch.BatchMaxSize.Load(), // updated by FlushProbe in real-time, read here for logging only
+			"batch_size", at.Config.Batch.BatchMaxSize.Load(),
 			"batch_timeout_ms", at.Config.Batch.BatchTimeout.Load(),
 			"smoothed_eps", at.GlobalState.Probe.SmoothedEPS(),
+		)
+		return
+	}
+
+	for _, tp := range tunables {
+		slog.Info("AUTO-TUNER",
+			"sink", tp.SinkName(),
+			"ram_state", at.ramStateLabel(),
+			"pending_events", tp.PendingEvents(),
+			"workers", at.Config.DataProcessing.DataProcessingWorkerCount.Load(),
+			"batch_size", tp.BatchMaxSize(),
+			"batch_timeout_ms", tp.BatchTimeoutMs(),
+			"smoothed_eps", tp.Probe().SmoothedEPS(),
 		)
 	}
 }
 
-func (at *AutoTuner) checkRAMGuard() {
-	v, err := mem.VirtualMemory()
+func (at *AutoTuner) tunablePipelines() []sinks.TunablePipeline {
+	if at.Pipeline == nil {
+		return nil
+	}
+	if provider, ok := at.Pipeline.(tunableProvider); ok {
+		return provider.TunablePipelines()
+	}
+	if tp, ok := at.Pipeline.(sinks.TunablePipeline); ok && tp.IsActive() {
+		return []sinks.TunablePipeline{tp}
+	}
+	return nil
+}
+
+func (at *AutoTuner) checkRAMGuard(tunables []sinks.TunablePipeline) {
+	snap, err := at.readMemory()
 	if err != nil {
 		slog.Warn("AUTO-TUNER: Unable to read system memory; skipping this RAM guard cycle", "error", err)
 		return
 	}
 
+	heapMB := float64(snap.ProcessHeap) / (1024 * 1024)
+	var processPercent float64
+	if snap.HostTotalBytes > 0 {
+		processPercent = float64(snap.ProcessHeap) / float64(snap.HostTotalBytes) * 100.0
+	}
+
+	underPressure := (snap.HostUsedPercent >= ramCeilingPercent && heapMB >= ramMinProcessHeapMB) ||
+		processPercent >= ramProcessMaxPercent
+	safeToResume := (snap.HostUsedPercent < ramSafeResumePercent || heapMB < ramResumeProcessHeapMB) &&
+		processPercent < ramProcessResumePercent
+
 	switch at.ramState {
 	case ramNormal:
-		if v.UsedPercent >= ramCeilingPercent {
+		if underPressure {
 			at.ramState = ramThrottled
-			at.GlobalState.Probe.SetRAMThrottled(true) // Freeze probe adjustments during throttling.
-			at.haltBatch(v.UsedPercent, "RAM ceiling exceeded for the first time; reducing batch size immediately")
+			at.setRAMThrottle(true, tunables)
+			slog.Warn("AUTO-TUNER: RAM pressure exceeded threshold; pausing WAL intake while sinks drain",
+				"host_ram_used_percent", snap.HostUsedPercent,
+				"process_heap_mb", heapMB,
+				"process_ram_percent", processPercent)
 		}
 
 	case ramThrottled:
-		if v.UsedPercent < ramSafeResumePercent {
+		if safeToResume {
 			at.ramState = ramNormal
-			at.GlobalState.Probe.SetRAMThrottled(false)
-			slog.Info("AUTO-TUNER: RAM usage is below the safe threshold; resuming FlushProbe adjustments",
-				"ram_used_percent", v.UsedPercent)
-		} else if v.UsedPercent >= ramCeilingPercent {
-			// Apply at most one reduction per tuner cycle, giving the backlog time
-			// to drain before another reduction.
-			at.haltBatch(v.UsedPercent, "RAM ceiling remains exceeded after one cycle; reducing batch size again")
+			at.setRAMThrottle(false, tunables)
+			slog.Info("AUTO-TUNER: RAM usage recovered below safe threshold; resuming WAL intake and FlushProbe",
+				"host_ram_used_percent", snap.HostUsedPercent,
+				"process_heap_mb", heapMB,
+				"process_ram_percent", processPercent)
 		}
 	}
 }
 
-// haltBatch halves the current batch size, bounded by the emergency minimum
-// to avoid excessive per-flush overhead while the backlog drains.
-func (at *AutoTuner) haltBatch(ramPercent float64, note string) {
-	cur := at.Config.Batch.BatchMaxSize.Load()
-	next := cur / 2
-	if next < models.RAMEmergencyMinBatch {
-		next = models.RAMEmergencyMinBatch
+func (at *AutoTuner) setRAMThrottle(throttled bool, tunables []sinks.TunablePipeline) {
+	if at.GlobalState != nil {
+		at.GlobalState.SetRAMThrottled(throttled)
+		if at.GlobalState.Probe != nil {
+			at.GlobalState.Probe.SetRAMThrottled(throttled)
+		}
 	}
-	at.Config.Batch.BatchMaxSize.Store(next)
-	at.GlobalState.Probe.ForceSet(next) // Keep the probe aligned with the forced value.
-	slog.Warn("AUTO-TUNER: "+note,
-		"ram_used_percent", ramPercent, "batch_size_before", cur, "batch_size_after", next)
+	for _, tp := range tunables {
+		if p := tp.Probe(); p != nil {
+			p.SetRAMThrottled(throttled)
+		}
+	}
 }
 
 func (at *AutoTuner) ramStateLabel() string {
@@ -162,10 +249,25 @@ func (at *AutoTuner) ramStateLabel() string {
 	return "normal"
 }
 
-func (at *AutoTuner) tuneWorkerCount() {
-	pending := at.Pipeline.PendingEvents()
-	eps := at.GlobalState.Probe.SmoothedEPS()
-	backlogSec := float64(pending) / max(eps, 1)
+func (at *AutoTuner) tuneWorkerCount(tunables []sinks.TunablePipeline) {
+	var backlogSec float64
+	var pending int64
+
+	if len(tunables) > 0 {
+		for _, tp := range tunables {
+			p := tp.PendingEvents()
+			eps := tp.Probe().SmoothedEPS()
+			b := float64(p) / max(eps, 1)
+			if b > backlogSec {
+				backlogSec = b
+				pending = p
+			}
+		}
+	} else if at.Pipeline != nil {
+		pending = at.Pipeline.PendingEvents()
+		eps := at.GlobalState.Probe.SmoothedEPS()
+		backlogSec = float64(pending) / max(eps, 1)
+	}
 
 	workers := at.Config.DataProcessing.DataProcessingWorkerCount.Load()
 	switch {
@@ -181,24 +283,38 @@ func (at *AutoTuner) tuneWorkerCount() {
 	}
 }
 
-// tuneTimeout uses StableBatch and SmoothedEPS instead of the currently
-// probing batch size and instantaneous EPS. This keeps timeout tuning separate
-// from batch-size probing and avoids alternating large and small estimates.
-//
-// tuneTimeout updates the timeout from smoothed EPS and the converged batch
-// estimate. It keeps the current value while the system is idle.
-func (at *AutoTuner) tuneTimeout() {
+// tuneTimeouts computes an independent BatchTimeout for each active sink from
+// that sink's own StableBatch and SmoothedEPS.
+func (at *AutoTuner) tuneTimeouts(tunables []sinks.TunablePipeline) {
+	if len(tunables) == 0 {
+		if timeoutMs, ok := at.computeTimeoutMs(at.GlobalState.Probe); ok {
+			at.Config.Batch.BatchTimeout.Store(timeoutMs)
+		}
+		return
+	}
+
+	for _, tp := range tunables {
+		if timeoutMs, ok := at.computeTimeoutMs(tp.Probe()); ok {
+			tp.SetBatchTimeoutMs(timeoutMs)
+		}
+	}
+}
+
+func (at *AutoTuner) computeTimeoutMs(probe *models.FlushProbe) (int64, bool) {
+	if probe == nil {
+		return 0, false
+	}
 	if at.tickInterval > 0 {
-		idleFor := time.Since(at.GlobalState.Probe.LastFlushAt())
-		if idleFor > at.tickInterval*idleStaleFactor {
-			return
+		lastFlush := probe.LastFlushAt()
+		if lastFlush.IsZero() || time.Since(lastFlush) > at.tickInterval*idleStaleFactor {
+			return 0, false
 		}
 	}
 
-	eps := at.GlobalState.Probe.SmoothedEPS()
-	b, ok := at.GlobalState.Probe.StableBatch()
+	eps := probe.SmoothedEPS()
+	b, ok := probe.StableBatch()
 	if !ok || eps <= 0 {
-		return // not enough stable data, keep current timeout instead of guessing
+		return 0, false
 	}
 
 	timeoutMs := int64(float64(b) / eps * 1000.0 * timeoutMarginFactor)
@@ -208,5 +324,5 @@ func (at *AutoTuner) tuneTimeout() {
 	if timeoutMs > maxTimeoutMs {
 		timeoutMs = maxTimeoutMs
 	}
-	at.Config.Batch.BatchTimeout.Store(timeoutMs)
+	return timeoutMs, true
 }

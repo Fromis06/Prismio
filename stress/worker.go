@@ -143,7 +143,7 @@ func worker(c Config, n int64) (result Result, err error) {
 		_ = a.MultiSink.Stop()
 	}()
 	if cfg.Tuning.IsAutomatic() {
-		a.AutoTuner.Start()
+		a.AutoTuner.Start(ctx)
 	}
 	ready := time.NewTimer(30 * time.Second)
 	defer ready.Stop()
