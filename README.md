@@ -261,6 +261,11 @@ and Toxiproxy logs before cleaning up the containers.
 
 ## Notes
 
+For repeatable Docker load tests with 100k / 1M / 10M events, configurable repetitions,
+a Run/Stop dashboard, EPS charts, downloadable reports, and automatic test-data
+cleanup, see [Stress Lab](stress/README.md). Start with `.\stress\start.ps1` or
+`docker compose -f stress/compose.yml up -d --build`, then open http://localhost:8090.
+
 This is currently a learning/experimental project. Security hardening such as TLS enforcement and secrets management is not enabled by default. Prometheus metrics and the remote HTTP configuration endpoint are not currently active. Prismio does not create destination schemas or tables, so those must be prepared in advance. Long periods of RAM pressure may interrupt replication feedback while WAL intake is paused.
 
 The examples and benchmark figures in this README are illustrative and may not represent the system's behavior with complete accuracy. Use them as general references rather than guaranteed results.

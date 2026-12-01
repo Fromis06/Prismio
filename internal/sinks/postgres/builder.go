@@ -3,6 +3,7 @@ package postgres
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"my-cdc/internal/pb"
@@ -41,10 +42,10 @@ func (b *Builder) BuildQuery(e *pb.ChangeEvent) (string, []any) {
 		var colNames []string
 		var placeholders []string
 
-		for colName, val := range after {
+		for _, colName := range sortedKeys(after) {
 			colNames = append(colNames, colName)
 			placeholders = append(placeholders, fmt.Sprintf("$%d", paramIndex))
-			args = append(args, val)
+			args = append(args, after[colName])
 			paramIndex++
 		}
 
@@ -90,9 +91,9 @@ func (b *Builder) BuildQuery(e *pb.ChangeEvent) (string, []any) {
 		query.WriteString(fmt.Sprintf("UPDATE %s SET ", e.Table))
 
 		var setClauses []string
-		for colName, val := range after {
+		for _, colName := range sortedKeys(after) {
 			setClauses = append(setClauses, fmt.Sprintf("%s = $%d", colName, paramIndex))
-			args = append(args, val)
+			args = append(args, after[colName])
 			paramIndex++
 		}
 		query.WriteString(strings.Join(setClauses, ", "))
@@ -132,4 +133,13 @@ func (b *Builder) appendWhereClause(query *strings.Builder, args *[]any, paramIn
 
 	query.WriteString(strings.Join(whereClauses, " AND "))
 	query.WriteString(";")
+}
+
+func sortedKeys(row map[string]any) []string {
+	columns := make([]string, 0, len(row))
+	for column := range row {
+		columns = append(columns, column)
+	}
+	sort.Strings(columns)
+	return columns
 }

@@ -1,7 +1,6 @@
 package capture
 
 import (
-	"context"
 	"fmt"
 	"sort"
 
@@ -9,11 +8,6 @@ import (
 	"my-cdc/internal/models"
 	"my-cdc/internal/sinks"
 )
-
-// Listener defines the common contract for Capture sources.
-type Listener interface {
-	Start(ctx context.Context, url string, state *models.GlobalState) error
-}
 
 // Factory is the constructor function that creates a specific Listener.
 type Factory func(cfg *config.AppConfig, multiSink *sinks.MultiSink, eventsCount *models.EventsCount) Listener
