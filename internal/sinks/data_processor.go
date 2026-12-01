@@ -17,10 +17,16 @@ import (
 // is flushing. Keep it low so backpressure still bounds memory.
 const flushPipelineDepth = 3
 
+// minBatchWorkerChunk keeps multi-row statements well-compacted when building
+// batches in parallel across workers (e.g., SQL Server supports up to 1000 rows
+// per MERGE VALUES clause).
+const minBatchWorkerChunk = 1000
+
 // readyBatch is passed from collecting to flushing.
 type readyBatch struct {
 	queries    []string
 	args       [][]any
+	eventCount int64  // Logical events covered by this batch (may exceed len(queries) when compacted).
 	reason     string // "Batch full" | "Timeout" | "Shutdown"
 	checkpoint uint64 // 0 means "no checkpoint to commit with this flush"
 }
@@ -40,10 +46,25 @@ type DataProcessor struct {
 	wg            sync.WaitGroup              // Waits for BOTH collectorLoop and flusherLoop to finish before shutting down.
 	isActive      atomic.Bool                 // Live/dead state of the Sink.
 	pendingEvents atomic.Int64
+
+	// Per-sink adaptive tuning state so multiple sinks never corrupt each
+	// other's EPS probe, batch size, or batch timeout.
+	probe        *models.FlushProbe
+	batchMaxSize atomic.Int64
+	batchTimeout atomic.Int64
 }
 
 func NewDataProcessor(name string, cfg *config.AppConfig, builder QueryBuilder, executor DatabaseExecutor, globalState *models.GlobalState) *DataProcessor {
 	ctx, cancel := context.WithCancel(context.Background())
+	initialBatch := cfg.Batch.BatchMaxSize.Load()
+	if initialBatch <= 0 {
+		initialBatch = models.SafeMinBatch
+	}
+	initialTimeout := cfg.Batch.BatchTimeout.Load()
+	if initialTimeout <= 0 {
+		initialTimeout = 200
+	}
+
 	dp := &DataProcessor{
 		Name:        name,
 		Config:      cfg,
@@ -55,9 +76,72 @@ func NewDataProcessor(name string, cfg *config.AppConfig, builder QueryBuilder, 
 		ctx:         ctx,
 		cancel:      cancel,
 		GlobalState: globalState,
+		probe:       models.NewFlushProbe(models.SafeMinBatch, models.SafeMaxBatch, initialBatch),
 	}
+	dp.batchMaxSize.Store(initialBatch)
+	dp.batchTimeout.Store(initialTimeout)
 	dp.isActive.Store(true)
 	return dp
+}
+
+// SinkName identifies this sink for per-sink tuning and diagnostics.
+func (dp *DataProcessor) SinkName() string {
+	return dp.Name
+}
+
+// Probe returns this sink's dedicated FlushProbe instance.
+func (dp *DataProcessor) Probe() *models.FlushProbe {
+	return dp.probe
+}
+
+// BatchMaxSize returns the active batch size target for this sink.
+func (dp *DataProcessor) BatchMaxSize() int64 {
+	return dp.currentBatchMaxSize()
+}
+
+// SetBatchMaxSize updates this sink's per-sink adaptive batch size target.
+func (dp *DataProcessor) SetBatchMaxSize(size int64) {
+	if size > 0 {
+		dp.batchMaxSize.Store(size)
+	}
+}
+
+// BatchTimeoutMs returns the active batch timeout (in milliseconds) for this sink.
+func (dp *DataProcessor) BatchTimeoutMs() int64 {
+	return dp.currentBatchTimeoutMs()
+}
+
+// SetBatchTimeoutMs updates this sink's per-sink adaptive batch timeout (in milliseconds).
+func (dp *DataProcessor) SetBatchTimeoutMs(ms int64) {
+	if ms > 0 {
+		dp.batchTimeout.Store(ms)
+	}
+}
+
+func (dp *DataProcessor) currentBatchMaxSize() int64 {
+	var size int64
+	if dp.Config.Tuning.IsAutomatic() {
+		size = dp.batchMaxSize.Load()
+	} else {
+		size = dp.Config.Batch.BatchMaxSize.Load()
+	}
+	if size <= 0 {
+		return 1
+	}
+	return size
+}
+
+func (dp *DataProcessor) currentBatchTimeoutMs() int64 {
+	var ms int64
+	if dp.Config.Tuning.IsAutomatic() {
+		ms = dp.batchTimeout.Load()
+	} else {
+		ms = dp.Config.Batch.BatchTimeout.Load()
+	}
+	if ms <= 0 {
+		return 1
+	}
+	return ms
 }
 
 // WriteBatch wraps events for this single consumer.
@@ -106,33 +190,171 @@ func (dp *DataProcessor) PendingEvents() int64 {
 	return dp.pendingEvents.Load()
 }
 
-// collectorLoop receives events, fans out SQL-building across
-// DataProcessingWorkerCount goroutines (unchanged from before), and cuts
-// batches according to BatchMaxSize/BatchTimeout. It NEVER performs network
-// I/O itself — enqueue() just hands a fully-built batch off to flusherLoop
-// through readyChan and returns immediately, so gathering the next batch is
-// never blocked behind a flush's RTT.
+// collectorLoop receives events, builds SQL statements (using multi-row batching
+// when supported by the Builder), and cuts batches according to this sink's
+// BatchMaxSize/BatchTimeout. It NEVER performs network I/O itself — enqueue()
+// hands a fully-built batch off to flusherLoop through readyChan so gathering
+// overlaps with destination RTT.
 func (dp *DataProcessor) collectorLoop() {
-	var currentQueries []string
-	var currentArgs [][]any
-
 	defer dp.wg.Done()
 	defer close(dp.readyChan) // collectorLoop is the sole writer of readyChan — it is responsible for closing it.
+
+	if batchBuilder, ok := dp.Builder.(BatchQueryBuilder); ok {
+		dp.runBatchCollectorLoop(batchBuilder)
+		return
+	}
+
+	dp.runSingleQueryCollectorLoop()
+}
+
+func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
+	var currentEvents []*pb.ChangeEvent
+	var currentLastCheckpoint uint64
+
+	ticker := time.NewTicker(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
+	defer ticker.Stop()
+
+	enqueue := func(n int64, reason string) {
+		if n <= 0 || int64(len(currentEvents)) < n {
+			if len(currentEvents) == 0 && currentLastCheckpoint > 0 {
+				dp.GlobalState.UpdateCheckpoint(dp.Name, currentLastCheckpoint)
+				currentLastCheckpoint = 0
+			}
+			return
+		}
+
+		flushQ, flushA := dp.buildBatchStatements(batchBuilder, currentEvents[:n])
+
+		remaining := int64(len(currentEvents)) - n
+		var ckpt uint64
+		if remaining == 0 {
+			ckpt = currentLastCheckpoint
+			currentLastCheckpoint = 0
+		}
+
+		copy(currentEvents[:remaining], currentEvents[n:])
+		clear(currentEvents[remaining:])
+		currentEvents = currentEvents[:remaining]
+
+		if len(flushQ) == 0 {
+			models.QueryPool.Put(flushQ[:0])
+			models.ArgsPool.Put(flushA[:0])
+			if ckpt > 0 {
+				dp.GlobalState.UpdateCheckpoint(dp.Name, ckpt)
+			}
+			return
+		}
+
+		dp.sendReadyBatch(&readyBatch{
+			queries:    flushQ,
+			args:       flushA,
+			eventCount: n,
+			reason:     reason,
+			checkpoint: ckpt,
+		})
+	}
+
+	for {
+		select {
+		case <-dp.stopChan:
+			enqueue(int64(len(currentEvents)), "Shutdown")
+			return
+
+		case sharedBag := <-dp.EventChan:
+			dp.pendingEvents.Add(-int64(len(sharedBag.Events)))
+			if !dp.isActive.Load() {
+				sharedBag.Done()
+				continue
+			}
+
+			eventsBuffer := sharedBag.Events
+			if len(eventsBuffer) > 0 {
+				lastCheckPoint := eventsBuffer[len(eventsBuffer)-1].GetOffset().GetLsn()
+				if lastCheckPoint > currentLastCheckpoint {
+					currentLastCheckpoint = lastCheckPoint
+				}
+			}
+
+			for _, e := range eventsBuffer {
+				if e != nil && e.Table != "" {
+					currentEvents = append(currentEvents, e)
+				}
+			}
+			sharedBag.Done()
+
+			if int64(len(currentEvents)) >= dp.currentBatchMaxSize() {
+				ticker.Reset(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
+			}
+			for int64(len(currentEvents)) >= dp.currentBatchMaxSize() {
+				enqueue(dp.currentBatchMaxSize(), "Batch full")
+			}
+
+		case <-ticker.C:
+			if dp.isActive.Load() {
+				enqueue(int64(len(currentEvents)), "Timeout")
+			}
+			ticker.Reset(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
+		}
+	}
+}
+
+func (dp *DataProcessor) buildBatchStatements(batchBuilder BatchQueryBuilder, events []*pb.ChangeEvent) ([]string, [][]any) {
+	flushQ := models.QueryPool.Get().([]string)[:0]
+	flushA := models.ArgsPool.Get().([][]any)[:0]
+
+	numWorkers := int(dp.Config.DataProcessing.DataProcessingWorkerCount.Load())
+	if numWorkers <= 1 || len(events) <= minBatchWorkerChunk {
+		q, a := batchBuilder.BuildBatch(events)
+		flushQ = append(flushQ, q...)
+		flushA = append(flushA, a...)
+		return flushQ, flushA
+	}
+
+	maxWorkers := (len(events) + minBatchWorkerChunk - 1) / minBatchWorkerChunk
+	if numWorkers > maxWorkers {
+		numWorkers = maxWorkers
+	}
+	chunkSize := (len(events) + numWorkers - 1) / numWorkers
+
+	var wg sync.WaitGroup
+	workerQueries := make([][]string, numWorkers)
+	workerArgs := make([][][]any, numWorkers)
+
+	for w := 0; w < numWorkers; w++ {
+		wStart := w * chunkSize
+		if wStart >= len(events) {
+			break
+		}
+		wEnd := wStart + chunkSize
+		if wEnd > len(events) {
+			wEnd = len(events)
+		}
+		subChunk := events[wStart:wEnd]
+		wg.Add(1)
+		go func(workerID int, chunk []*pb.ChangeEvent) {
+			defer wg.Done()
+			workerQueries[workerID], workerArgs[workerID] = batchBuilder.BuildBatch(chunk)
+		}(w, subChunk)
+	}
+	wg.Wait()
+
+	for i := 0; i < numWorkers; i++ {
+		flushQ = append(flushQ, workerQueries[i]...)
+		flushA = append(flushA, workerArgs[i]...)
+	}
+	return flushQ, flushA
+}
+
+func (dp *DataProcessor) runSingleQueryCollectorLoop() {
+	var currentQueries []string
+	var currentArgs [][]any
 
 	// Track the largest Checkpoint in the batch to update GlobalState.
 	var currentLastCheckpoint uint64
 
-	ticker := time.NewTicker(time.Duration(dp.Config.Batch.BatchTimeout.Load()) * time.Millisecond)
+	ticker := time.NewTicker(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
 	defer ticker.Stop()
 
-	// enqueue cuts exactly the first 'n' elements into a FRESH pool-backed
-	// copy (never sharing a backing array with the remainder that stays in
-	// currentQueries/currentArgs, which collectorLoop keeps mutating right
-	// after this call — sharing would race with flusherLoop reading it) and
-	// hands it off through readyChan. The send blocking when flusherLoop is
-	// still busy with a previous batch is the intended backpressure — it
-	// naturally propagates up into EventChan / the bag pool, the same way a
-	// full BatchMaxSize used to.
 	enqueue := func(n int64, reason string) {
 		if n <= 0 || int64(len(currentQueries)) < n {
 			// Update the checkpoint even when the batch is empty but contains dummy events.
@@ -148,11 +370,6 @@ func (dp *DataProcessor) collectorLoop() {
 		flushQ = append(flushQ, currentQueries[:n]...)
 		flushA = append(flushA, currentArgs[:n]...)
 
-		// Only attach the checkpoint to the LAST cut containing the final
-		// event of the current buffer part — if there's a remainder after
-		// 'n', the checkpoint (corresponding to the last event of the bag)
-		// should not be committed yet because that remainder corresponds to
-		// events AFTER the held checkpoint, which will be sent in a later cut.
 		remaining := int64(len(currentQueries)) - n
 		var ckpt uint64
 		if remaining == 0 {
@@ -160,26 +377,21 @@ func (dp *DataProcessor) collectorLoop() {
 			currentLastCheckpoint = 0
 		}
 
-		// Shrink the accumulation buffer AFTER copying the flushed part out —
-		// safe now since flushQ/flushA own independent backing arrays and
-		// won't be touched by the append below.
 		currentQueries = append(currentQueries[:0], currentQueries[n:]...)
 		currentArgs = append(currentArgs[:0], currentArgs[n:]...)
 
-		select {
-		case dp.readyChan <- &readyBatch{queries: flushQ, args: flushA, reason: reason, checkpoint: ckpt}:
-		case <-dp.ctx.Done():
-			// Shutting down mid-send: nobody will consume this batch now,
-			// so return its slices to the pool ourselves to avoid a leak.
-			models.QueryPool.Put(flushQ[:0])
-			models.ArgsPool.Put(flushA[:0])
-		}
+		dp.sendReadyBatch(&readyBatch{
+			queries:    flushQ,
+			args:       flushA,
+			eventCount: n,
+			reason:     reason,
+			checkpoint: ckpt,
+		})
 	}
 
 	for {
 		select {
 		case <-dp.stopChan:
-			// Hand off all remaining buffered events on Shutdown.
 			enqueue(int64(len(currentQueries)), "Shutdown")
 			return
 
@@ -192,8 +404,11 @@ func (dp *DataProcessor) collectorLoop() {
 
 			eventsBuffer := sharedBag.Events
 
-			activeMaxSize := dp.Config.Batch.BatchMaxSize.Load()
+			activeMaxSize := dp.currentBatchMaxSize()
 			numWorkers := int(dp.Config.DataProcessing.DataProcessingWorkerCount.Load())
+			if numWorkers <= 0 {
+				numWorkers = 1
+			}
 
 			if len(eventsBuffer) > 0 {
 				lastEvent := eventsBuffer[len(eventsBuffer)-1]
@@ -242,50 +457,57 @@ func (dp *DataProcessor) collectorLoop() {
 			wg.Wait()
 
 			for i := 0; i < numWorkers; i++ {
-				currentQueries = append(currentQueries, workerQueries[i]...)
-				currentArgs = append(currentArgs, workerArgs[i]...)
+				if workerQueries[i] != nil {
+					currentQueries = append(currentQueries, workerQueries[i]...)
+					currentArgs = append(currentArgs, workerArgs[i]...)
 
-				models.QueryPool.Put(workerQueries[i])
-				models.ArgsPool.Put(workerArgs[i])
+					models.QueryPool.Put(workerQueries[i][:0])
+					models.ArgsPool.Put(workerArgs[i][:0])
+				}
 			}
 
-			// Handle buffer overflow with a loop, utilizing the new BatchMaxSize after each enqueue call.
 			if int64(len(currentQueries)) >= activeMaxSize {
-				ticker.Reset(time.Duration(dp.Config.Batch.BatchTimeout.Load()) * time.Millisecond)
+				ticker.Reset(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
 			}
-			for int64(len(currentQueries)) >= dp.Config.Batch.BatchMaxSize.Load() {
-				n := dp.Config.Batch.BatchMaxSize.Load()
+			for int64(len(currentQueries)) >= dp.currentBatchMaxSize() {
+				n := dp.currentBatchMaxSize()
 				enqueue(n, "Batch full")
 			}
 			sharedBag.Done()
 
 		case <-ticker.C:
-			if dp.isActive.Load() { // Timeout will also hand off all remaining buffered events.
+			if dp.isActive.Load() {
 				enqueue(int64(len(currentQueries)), "Timeout")
 			}
-			ticker.Reset(time.Duration(dp.Config.Batch.BatchTimeout.Load()) * time.Millisecond)
+			ticker.Reset(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
 		}
+	}
+}
+
+func (dp *DataProcessor) sendReadyBatch(rb *readyBatch) {
+	select {
+	case dp.readyChan <- rb:
+	case <-dp.ctx.Done():
+		// Shutting down mid-send: nobody will consume this batch now,
+		// so return its slices to the pool ourselves to avoid a leak.
+		models.QueryPool.Put(rb.queries[:0])
+		models.ArgsPool.Put(rb.args[:0])
 	}
 }
 
 // flusherLoop is the only goroutine per DataProcessor that talks to the
 // destination. It drains readyChan strictly in order — one batch at a time,
 // never concurrently — so checkpoints always commit in the order events
-// actually occurred, and FlushProbe only ever sees one clean, sequential
-// stream of eps samples (running several of these in parallel per sink would
-// interleave samples from overlapping flushes and break the P&O algorithm's
-// single-stable-signal assumption).
-//
-// Because gathering (collectorLoop) and executing (flusherLoop) now run
-// concurrently, RTT spent here blocked on the destination no longer stalls
-// event gathering — collectorLoop keeps building the next batch in the
-// meantime, which is what allows batch size to actually grow large enough
-// to amortize a high-RTT destination instead of staying stuck small.
+// actually occurred, and this sink's FlushProbe only ever sees one clean,
+// sequential stream of EPS samples.
 func (dp *DataProcessor) flusherLoop() {
 	defer dp.wg.Done()
 
 	for rb := range dp.readyChan { // Exits cleanly once collectorLoop closes readyChan.
-		n := int64(len(rb.queries))
+		eventCount := rb.eventCount
+		if eventCount <= 0 {
+			eventCount = int64(len(rb.queries))
+		}
 
 		flushTimeout := time.Duration(dp.Config.Batch.FlushTimeoutMs.Load()) * time.Millisecond
 		execCtx, execCancel := context.WithTimeout(dp.ctx, flushTimeout)
@@ -310,33 +532,30 @@ func (dp *DataProcessor) flusherLoop() {
 
 			// Batch-size probing is an AutoTuner responsibility even though it
 			// runs on each flush. Manual mode must not feed the probe or write a
-			// new target back to the user-configured batch size.
-			if dp.Config.Tuning.IsAutomatic() {
+			// new target back to the batch size.
+			if dp.Config.Tuning.IsAutomatic() && eventCount > 0 {
 				var nextTarget int64
 				switch rb.reason {
 				case "Batch full":
-					nextTarget = dp.GlobalState.Probe.RecordFullFlush(n)
+					nextTarget = dp.probe.RecordFullFlush(eventCount)
 				case "Timeout":
-					nextTarget = dp.GlobalState.Probe.RecordTimeoutFlush(n)
+					nextTarget = dp.probe.RecordTimeoutFlush(eventCount)
 				default:
-					nextTarget = dp.Config.Batch.BatchMaxSize.Load()
+					nextTarget = dp.batchMaxSize.Load()
 				}
-				dp.Config.Batch.BatchMaxSize.Store(nextTarget)
+				dp.batchMaxSize.Store(nextTarget)
 			}
 		}
 
-		// Diagnostic logging: raw vs smoothed eps and current vs stable
-		// batch, so tuning behavior (e.g. under injected network RTT) can be
-		// verified from logs instead of guessed at. Kept as a single Info
-		// line per flush — cheap relative to the flush itself.
-		stats := dp.GlobalState.Probe.LastFlushStats()
+		stats := dp.probe.LastFlushStats()
 		slog.Info("Flushing batch to destination",
 			"sink", dp.Name, "reason", rb.reason,
-			"query_count", n, "checkpoint_lsn", rb.checkpoint,
+			"query_count", eventCount, "statement_count", len(rb.queries),
+			"checkpoint_lsn", rb.checkpoint,
 			"exec_ms", execDuration.Milliseconds(),
 			"raw_eps", stats.RawEPS, "smoothed_eps", stats.SmoothedEPS,
 			"batch_current", stats.CurrentSize, "batch_stable", stats.StableSize,
-			"next_batch_target", dp.Config.Batch.BatchMaxSize.Load(),
+			"next_batch_target", dp.currentBatchMaxSize(),
 			"error", err,
 		)
 
