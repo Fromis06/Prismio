@@ -1,0 +1,47 @@
+name: prismio-stress
+services:
+  source:
+    image: postgres:16-alpine
+    command: [postgres, -c, wal_level=logical, -c, max_replication_slots=4, -c, max_wal_senders=4]
+    environment:
+      POSTGRES_USER: stress
+      POSTGRES_PASSWORD: stress
+      POSTGRES_DB: stress
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U stress -d stress]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes: [source-data:/var/lib/postgresql/data]
+  target:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: stress
+      POSTGRES_PASSWORD: stress
+      POSTGRES_DB: stress
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U stress -d stress]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes: [target-data:/var/lib/postgresql/data]
+  dashboard:
+    build:
+      context: ..
+      dockerfile: stress/Dockerfile
+    ports: ["127.0.0.1:8090:8090"]
+    environment:
+      STRESS_ENVIRONMENT: docker
+      SOURCE_URL: postgres://stress:stress@source:5432/stress?sslmode=disable
+      TARGET_URL: postgres://stress:stress@target:5432/stress?sslmode=disable
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./reports:/app/reports
+    depends_on:
+      source: {condition: service_healthy}
+      target: {condition: service_healthy}
+    init: true
+    stop_grace_period: 90s
+volumes:
+  source-data:
+  target-data:

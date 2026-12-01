@@ -1,0 +1,11 @@
+**
+!go.mod
+!go.sum
+!internal
+!internal/**
+!stress
+!stress/**
+stress/reports
+stress/reports/**
+stress/bin
+stress/bin/**

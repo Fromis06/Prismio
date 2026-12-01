@@ -1,0 +1,14 @@
+{
+  "events": [100000, 1000000, 10000000],
+  "repetitions": 3,
+  "writers": 4,
+  "transaction_size": 1000,
+  "payload_bytes": 512,
+  "sample_ms": 2000,
+  "timeout_seconds": 3600,
+  "cooldown_seconds": 5,
+  "workers": 10,
+  "batch_size": 5000,
+  "batch_timeout_ms": 200,
+  "tuning": "manual"
+}
