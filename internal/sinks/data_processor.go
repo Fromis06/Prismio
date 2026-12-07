@@ -18,8 +18,7 @@ import (
 const flushPipelineDepth = 3
 
 // minBatchWorkerChunk keeps multi-row statements well-compacted when building
-// batches in parallel across workers (e.g., SQL Server supports up to 1000 rows
-// per MERGE VALUES clause).
+// batches in parallel across workers (e.g., 1,000 rows per multi-row statement).
 const minBatchWorkerChunk = 1000
 
 // readyBatch is passed from collecting to flushing.
@@ -82,6 +81,13 @@ func NewDataProcessor(name string, cfg *config.AppConfig, builder QueryBuilder, 
 	dp.batchTimeout.Store(initialTimeout)
 	dp.isActive.Store(true)
 	return dp
+}
+
+// SupportsDecoded reports whether this processor's Builder accepts pre-decoded
+// rows directly without requiring JSON-serialized ChangeEvent payloads.
+func (dp *DataProcessor) SupportsDecoded() bool {
+	_, ok := dp.Builder.(DecodedBatchBuilder)
+	return ok
 }
 
 // SinkName identifies this sink for per-sink tuning and diagnostics.
@@ -147,16 +153,36 @@ func (dp *DataProcessor) currentBatchTimeoutMs() int64 {
 // WriteBatch wraps events for this single consumer.
 func (dp *DataProcessor) WriteBatch(events []*pb.ChangeEvent) error { // Implements Pipeline interface
 	if len(events) > 0 {
-		// Only this processor owns this bag.
 		dp.WriteShared(models.NewSharedEventBag(events, 1))
 	}
 	return nil
 }
 
-// WriteShared receives a bag from MultiSink.
+// WriteDecodedBatch wraps events and pre-decoded rows for this single consumer.
+func (dp *DataProcessor) WriteDecodedBatch(events []*pb.ChangeEvent, decoded []models.DecodedRow) error {
+	if len(events) > 0 {
+		dp.WriteShared(models.NewSharedDecodedEventBag(events, decoded, 1))
+	}
+	return nil
+}
+
+// WriteShared receives a bag from MultiSink, blocking if EventChan is full.
 func (dp *DataProcessor) WriteShared(bag *models.SharedEventBag) {
 	dp.pendingEvents.Add(int64(len(bag.Events)))
 	dp.EventChan <- bag
+}
+
+// TryWriteShared delivers a bag without blocking when EventChan has room.
+func (dp *DataProcessor) TryWriteShared(bag *models.SharedEventBag) bool {
+	n := int64(len(bag.Events))
+	dp.pendingEvents.Add(n)
+	select {
+	case dp.EventChan <- bag:
+		return true
+	default:
+		dp.pendingEvents.Add(-n)
+		return false
+	}
 }
 
 // Start the collector and single flusher.
@@ -190,25 +216,25 @@ func (dp *DataProcessor) PendingEvents() int64 {
 	return dp.pendingEvents.Load()
 }
 
-// collectorLoop receives events, builds SQL statements (using multi-row batching
-// when supported by the Builder), and cuts batches according to this sink's
-// BatchMaxSize/BatchTimeout. It NEVER performs network I/O itself — enqueue()
-// hands a fully-built batch off to flusherLoop through readyChan so gathering
-// overlaps with destination RTT.
 func (dp *DataProcessor) collectorLoop() {
 	defer dp.wg.Done()
 	defer close(dp.readyChan) // collectorLoop is the sole writer of readyChan — it is responsible for closing it.
 
+	if decodedBuilder, ok := dp.Builder.(DecodedBatchBuilder); ok {
+		dp.runBatchCollectorLoop(decodedBuilder, nil)
+		return
+	}
 	if batchBuilder, ok := dp.Builder.(BatchQueryBuilder); ok {
-		dp.runBatchCollectorLoop(batchBuilder)
+		dp.runBatchCollectorLoop(nil, batchBuilder)
 		return
 	}
 
 	dp.runSingleQueryCollectorLoop()
 }
 
-func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
+func (dp *DataProcessor) runBatchCollectorLoop(decodedBuilder DecodedBatchBuilder, batchBuilder BatchQueryBuilder) {
 	var currentEvents []*pb.ChangeEvent
+	var currentDecoded []models.DecodedRow
 	var currentLastCheckpoint uint64
 
 	ticker := time.NewTicker(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
@@ -223,7 +249,11 @@ func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
 			return
 		}
 
-		flushQ, flushA := dp.buildBatchStatements(batchBuilder, currentEvents[:n])
+		var decodedChunk []models.DecodedRow
+		if len(currentDecoded) >= int(n) {
+			decodedChunk = currentDecoded[:n]
+		}
+		flushQ, flushA := dp.buildBatchStatements(decodedBuilder, batchBuilder, currentEvents[:n], decodedChunk)
 
 		remaining := int64(len(currentEvents)) - n
 		var ckpt uint64
@@ -236,9 +266,18 @@ func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
 		clear(currentEvents[remaining:])
 		currentEvents = currentEvents[:remaining]
 
+		if len(currentDecoded) > 0 {
+			remDec := int64(len(currentDecoded)) - n
+			if remDec < 0 {
+				remDec = 0
+			}
+			copy(currentDecoded[:remDec], currentDecoded[n:])
+			clear(currentDecoded[remDec:])
+			currentDecoded = currentDecoded[:remDec]
+		}
+
 		if len(flushQ) == 0 {
-			models.QueryPool.Put(flushQ[:0])
-			models.ArgsPool.Put(flushA[:0])
+			recycleBatchSlices(flushQ, flushA)
 			if ckpt > 0 {
 				dp.GlobalState.UpdateCheckpoint(dp.Name, ckpt)
 			}
@@ -268,6 +307,9 @@ func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
 			}
 
 			eventsBuffer := sharedBag.Events
+			decodedBuffer := sharedBag.Decoded
+			hasDecoded := decodedBuilder != nil && len(decodedBuffer) == len(eventsBuffer)
+
 			if len(eventsBuffer) > 0 {
 				lastCheckPoint := eventsBuffer[len(eventsBuffer)-1].GetOffset().GetLsn()
 				if lastCheckPoint > currentLastCheckpoint {
@@ -275,9 +317,15 @@ func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
 				}
 			}
 
-			for _, e := range eventsBuffer {
+			for i, e := range eventsBuffer {
 				if e != nil && e.Table != "" {
 					currentEvents = append(currentEvents, e)
+					if hasDecoded {
+						currentDecoded = append(currentDecoded, decodedBuffer[i])
+					} else if len(currentDecoded) > 0 {
+						// Keep slice alignment if a mixed bag without decoded rows arrives.
+						currentDecoded = append(currentDecoded, models.DecodedRow{})
+					}
 				}
 			}
 			sharedBag.Done()
@@ -298,13 +346,25 @@ func (dp *DataProcessor) runBatchCollectorLoop(batchBuilder BatchQueryBuilder) {
 	}
 }
 
-func (dp *DataProcessor) buildBatchStatements(batchBuilder BatchQueryBuilder, events []*pb.ChangeEvent) ([]string, [][]any) {
+func (dp *DataProcessor) buildBatchStatements(
+	decodedBuilder DecodedBatchBuilder,
+	batchBuilder BatchQueryBuilder,
+	events []*pb.ChangeEvent,
+	decoded []models.DecodedRow,
+) ([]string, [][]any) {
 	flushQ := models.QueryPool.Get().([]string)[:0]
 	flushA := models.ArgsPool.Get().([][]any)[:0]
 
+	buildChunk := func(ev []*pb.ChangeEvent, dec []models.DecodedRow) ([]string, [][]any) {
+		if decodedBuilder != nil {
+			return decodedBuilder.BuildDecodedBatch(ev, dec)
+		}
+		return batchBuilder.BuildBatch(ev)
+	}
+
 	numWorkers := int(dp.Config.DataProcessing.DataProcessingWorkerCount.Load())
 	if numWorkers <= 1 || len(events) <= minBatchWorkerChunk {
-		q, a := batchBuilder.BuildBatch(events)
+		q, a := buildChunk(events, decoded)
 		flushQ = append(flushQ, q...)
 		flushA = append(flushA, a...)
 		return flushQ, flushA
@@ -314,7 +374,10 @@ func (dp *DataProcessor) buildBatchStatements(batchBuilder BatchQueryBuilder, ev
 	if numWorkers > maxWorkers {
 		numWorkers = maxWorkers
 	}
-	chunkSize := (len(events) + numWorkers - 1) / numWorkers
+	// Align per-worker chunk sizes to multiples of minBatchWorkerChunk so
+	// multi-row builders don't emit fractured tail statements on every worker.
+	chunksPerWorker := (maxWorkers + numWorkers - 1) / numWorkers
+	chunkSize := chunksPerWorker * minBatchWorkerChunk
 
 	var wg sync.WaitGroup
 	workerQueries := make([][]string, numWorkers)
@@ -329,12 +392,16 @@ func (dp *DataProcessor) buildBatchStatements(batchBuilder BatchQueryBuilder, ev
 		if wEnd > len(events) {
 			wEnd = len(events)
 		}
-		subChunk := events[wStart:wEnd]
+		subEvents := events[wStart:wEnd]
+		var subDecoded []models.DecodedRow
+		if len(decoded) >= wEnd {
+			subDecoded = decoded[wStart:wEnd]
+		}
 		wg.Add(1)
-		go func(workerID int, chunk []*pb.ChangeEvent) {
+		go func(workerID int, ev []*pb.ChangeEvent, dec []models.DecodedRow) {
 			defer wg.Done()
-			workerQueries[workerID], workerArgs[workerID] = batchBuilder.BuildBatch(chunk)
-		}(w, subChunk)
+			workerQueries[workerID], workerArgs[workerID] = buildChunk(ev, dec)
+		}(w, subEvents, subDecoded)
 	}
 	wg.Wait()
 
@@ -348,8 +415,6 @@ func (dp *DataProcessor) buildBatchStatements(batchBuilder BatchQueryBuilder, ev
 func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 	var currentQueries []string
 	var currentArgs [][]any
-
-	// Track the largest Checkpoint in the batch to update GlobalState.
 	var currentLastCheckpoint uint64
 
 	ticker := time.NewTicker(time.Duration(dp.currentBatchTimeoutMs()) * time.Millisecond)
@@ -357,7 +422,6 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 
 	enqueue := func(n int64, reason string) {
 		if n <= 0 || int64(len(currentQueries)) < n {
-			// Update the checkpoint even when the batch is empty but contains dummy events.
 			if len(currentQueries) == 0 && currentLastCheckpoint > 0 {
 				dp.GlobalState.UpdateCheckpoint(dp.Name, currentLastCheckpoint)
 				currentLastCheckpoint = 0
@@ -377,8 +441,13 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 			currentLastCheckpoint = 0
 		}
 
-		currentQueries = append(currentQueries[:0], currentQueries[n:]...)
-		currentArgs = append(currentArgs[:0], currentArgs[n:]...)
+		copy(currentQueries[:remaining], currentQueries[n:])
+		clear(currentQueries[remaining:])
+		currentQueries = currentQueries[:remaining]
+
+		copy(currentArgs[:remaining], currentArgs[n:])
+		clear(currentArgs[remaining:])
+		currentArgs = currentArgs[:remaining]
 
 		dp.sendReadyBatch(&readyBatch{
 			queries:    flushQ,
@@ -403,7 +472,6 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 			}
 
 			eventsBuffer := sharedBag.Events
-
 			activeMaxSize := dp.currentBatchMaxSize()
 			numWorkers := int(dp.Config.DataProcessing.DataProcessingWorkerCount.Load())
 			if numWorkers <= 0 {
@@ -413,7 +481,6 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 			if len(eventsBuffer) > 0 {
 				lastEvent := eventsBuffer[len(eventsBuffer)-1]
 				lastCheckPoint := lastEvent.GetOffset().GetLsn()
-
 				if lastCheckPoint > currentLastCheckpoint {
 					currentLastCheckpoint = lastCheckPoint
 				}
@@ -443,7 +510,6 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 
 					for _, e := range subChunk {
 						q, a := dp.Builder.BuildQuery(e)
-
 						if q != "" {
 							localQueries = append(localQueries, q)
 							localArgs = append(localArgs, a)
@@ -460,9 +526,7 @@ func (dp *DataProcessor) runSingleQueryCollectorLoop() {
 				if workerQueries[i] != nil {
 					currentQueries = append(currentQueries, workerQueries[i]...)
 					currentArgs = append(currentArgs, workerArgs[i]...)
-
-					models.QueryPool.Put(workerQueries[i][:0])
-					models.ArgsPool.Put(workerArgs[i][:0])
+					recycleBatchSlices(workerQueries[i], workerArgs[i])
 				}
 			}
 
@@ -488,10 +552,18 @@ func (dp *DataProcessor) sendReadyBatch(rb *readyBatch) {
 	select {
 	case dp.readyChan <- rb:
 	case <-dp.ctx.Done():
-		// Shutting down mid-send: nobody will consume this batch now,
-		// so return its slices to the pool ourselves to avoid a leak.
-		models.QueryPool.Put(rb.queries[:0])
-		models.ArgsPool.Put(rb.args[:0])
+		recycleBatchSlices(rb.queries, rb.args)
+	}
+}
+
+func recycleBatchSlices(queries []string, args [][]any) {
+	if queries != nil {
+		clear(queries)
+		models.QueryPool.Put(queries[:0])
+	}
+	if args != nil {
+		clear(args)
+		models.ArgsPool.Put(args[:0])
 	}
 }
 
@@ -503,7 +575,7 @@ func (dp *DataProcessor) sendReadyBatch(rb *readyBatch) {
 func (dp *DataProcessor) flusherLoop() {
 	defer dp.wg.Done()
 
-	for rb := range dp.readyChan { // Exits cleanly once collectorLoop closes readyChan.
+	for rb := range dp.readyChan {
 		eventCount := rb.eventCount
 		if eventCount <= 0 {
 			eventCount = int64(len(rb.queries))
@@ -530,9 +602,6 @@ func (dp *DataProcessor) flusherLoop() {
 				dp.GlobalState.UpdateCheckpoint(dp.Name, rb.checkpoint)
 			}
 
-			// Batch-size probing is an AutoTuner responsibility even though it
-			// runs on each flush. Manual mode must not feed the probe or write a
-			// new target back to the batch size.
 			if dp.Config.Tuning.IsAutomatic() && eventCount > 0 {
 				var nextTarget int64
 				switch rb.reason {
@@ -559,7 +628,6 @@ func (dp *DataProcessor) flusherLoop() {
 			"error", err,
 		)
 
-		models.QueryPool.Put(rb.queries[:0])
-		models.ArgsPool.Put(rb.args[:0])
+		recycleBatchSlices(rb.queries, rb.args)
 	}
 }

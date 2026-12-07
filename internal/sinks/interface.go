@@ -21,6 +21,13 @@ type BatchQueryBuilder interface {
 	BuildBatch(events []*pb.ChangeEvent) (queries []string, args [][]any)
 }
 
+// DecodedBatchBuilder is an optional fast-path extension that accepts
+// pre-decoded, sorted column slices so sinks avoid json.Unmarshal and
+// per-row key sorting on the hot path.
+type DecodedBatchBuilder interface {
+	BuildDecodedBatch(events []*pb.ChangeEvent, decoded []models.DecodedRow) (queries []string, args [][]any)
+}
+
 // DatabaseExecutor is responsible for managing the physical connection
 // and executing SQL statements on the target database.
 type DatabaseExecutor interface {
@@ -38,6 +45,13 @@ type Pipeline interface {
 	Stop() error
 	IsActive() bool
 	PendingEvents() int64
+}
+
+// DecodedPipeline is an optional Pipeline extension that accepts pre-decoded
+// rows directly from capture drivers without JSON round-tripping.
+type DecodedPipeline interface {
+	SupportsDecoded() bool
+	WriteDecodedBatch(events []*pb.ChangeEvent, decoded []models.DecodedRow) error
 }
 
 // TunablePipeline exposes per-sink adaptive batching state so AutoTuner can

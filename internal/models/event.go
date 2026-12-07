@@ -5,6 +5,20 @@ import (
 	"my-cdc/internal/pb"
 )
 
+// ColumnValue holds a single decoded column name and value.
+// Slices of ColumnValue produced by capture drivers are sorted by Name so
+// downstream SQL builders skip JSON unmarshaling and per-row key sorting.
+type ColumnValue struct {
+	Name  string
+	Value any
+}
+
+// DecodedRow holds pre-decoded before/after columns for one ChangeEvent.
+type DecodedRow struct {
+	Before []ColumnValue
+	After  []ColumnValue
+}
+
 // CheckpointFileData holds checkpoint information for JSON serialization to disk.
 //
 // SourceType is a free-form string (e.g., "postgres", "mysql") that directly matches

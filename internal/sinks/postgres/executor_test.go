@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,15 @@ func TestExecutorExecuteBatchEmptyIsNoOp(t *testing.T) {
 	}
 	if err := executor.ExecuteBatch(context.Background(), []string{}, [][]any{}); err != nil {
 		t.Fatalf("expected nil error for empty batch, got %v", err)
+	}
+}
+
+func TestExecutorExecuteBatchValidatesInput(t *testing.T) {
+	executor := &Executor{}
+
+	err := executor.ExecuteBatch(context.Background(), []string{"SELECT 1"}, [][]any{{}})
+	if err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected uninitialized pool error, got %v", err)
 	}
 }
 
